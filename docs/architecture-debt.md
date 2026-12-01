@@ -789,3 +789,58 @@ Phase 0 地基 ──┬──> Phase 1 relay 核心 ──> Phase 2 计费（�
 - **rate-limit ticker「泄漏」**：`InMemoryRateLimiter` 是 middleware 包级单例，`Init` 幂等，ticker 本应随进程存活并在退出时消亡，不构成生产泄漏；仅在测试中反复 `Init` 新实例会累积 goroutine。为避免引入无必要的生命周期 API，不改。
 - **gopool 无界池**：`math.MaxInt32` 影响所有 relay 路径，改成有界需压测确定容量与降级策略，按「高风险仅给方案」不改。
 - **`setting/config.LoadFromDB` 零调用**：生产路径已由 `updateOptionMap → handleConfigUpdate` 逐 key 分发，接线会造成重复更新，不改。
+
+### 8.14 本系列 CI 验证清单与未决 gap（2026-12-01）
+
+本系列（`ccd91c605^..HEAD`，23 个提交）已全部推送至 `origin/custom/main`。本机受资源约束（零 Docker、无 gcc）无法完成三方言与 `-race` 验证，以下为交给 CI 的验收清单。
+
+#### 触发方式（关键）
+
+`.github/workflows/ci.yml` 的 trigger 只有 `pull_request: [opened, synchronize, closed]`，**没有 `push`**。因此推送到 `custom/main` 不会自动跑 CI，必须创建 PR 才会触发。
+
+#### CI 自动覆盖
+
+| 项 | 说明 |
+|---|---|
+| 三方言测试 | backend job 起 `mysql:8`(3306) + `postgres:15`(5432)，并注入 `TEST_MYSQL_DSN` / `TEST_POSTGRES_DSN`；未配置时静默 skip 的子测试会真实执行 |
+| `go vet ./...` / `go build ./...` | 根模块 + `relaykit` + `tokenkit` 各自独立执行 |
+| `make test` | 根模块全部包 + 两个独立模块 |
+| `gofmt` | 仅检查 PR 改动文件（主干未全量干净，故不做全量门禁） |
+| 前端 | `web/` 下 typecheck + test（本机 `node_modules` 缺失未跑，CI 会补） |
+
+#### CI 未覆盖，需单独补验
+
+**`-race` 无对应 job**。本系列有三处并发改动应过竞态检测：
+
+| 文件 | 并发改动 | 建议命令 |
+|---|---|---|
+| `model/channel_cache.go` | `CacheUpdateChannelStatus` 浅拷贝替换指针 + `channelGroupModelIndex` O(1) 定位 | `CGO_ENABLED=1 go test -race ./model/ -run 'TestCacheUpdateStatus'` |
+| `model/token_cache.go` | 读路径 fence 校验 + 写侧 fail-closed | `CGO_ENABLED=1 go test -race ./model/ -run 'TestCacheGetTokenByKey\|TestTokenMutationFailsClosed'` |
+| `common/system_monitor.go` | 可取消循环 + 包级 cancel 句柄 | `CGO_ENABLED=1 go test -race ./common/ -run 'TestSystemMonitor'` |
+
+也可整包跑：`CGO_ENABLED=1 go test -race ./model/ ./common/ ./controller/`（Linux runner 上 gcc 可用）。
+
+#### 逐项验证矩阵
+
+| 改动 | 已在本机验证 | CI 需确认 |
+|---|---|---|
+| SearchChannels SQL 下推（`model/channel_search.go`） | sqlite 过滤/计数/分页/越界页 | mysql/postgres 下 `GROUP BY type`、`LIMIT/OFFSET`、方言引号列名 |
+| `UpdateOption` / `loadOptionsFromDatabase` 错误传播 | sqlite 写失败与读失败路径 | mysql/postgres 下 `FirstOrCreate`/`Save` 失败语义一致 |
+| 审计写入返回 error（`model/audit_log.go`） | sqlite：库不可用返回哨兵 | ClickHouse 分支未验证（需 `LOG_SQL_DSN`），CI 亦不覆盖 |
+| 渠道缓存浅拷贝 + 索引 | sqlite 索引/桶等价、旧快照不变 | `-race`（见上表） |
+| token fence fail-closed | miniredis：fence 拒绝/TTL 恢复/故障 fail-closed | 真实 Redis 未验证；`-race`（见上表） |
+| 支付 webhook 日志脱敏（6 文件 33 处） | 静态守卫 + 单元测试 | 无运行时依赖，CI 仅需编译通过 |
+| 系统监控可取消 | 幂等/重启/取消 1s 内退出 | `-race`（见上表） |
+| footer DOMPurify | 未跑（无 node_modules） | 前端 typecheck + test |
+
+#### 测试隔离已核实
+
+新增的 sqlite 测试依赖 `mainDatabaseType` 默认值 `sqlite`；`channel_cache_test.go` / `channel_search_test.go` 显式设置并 `t.Cleanup` 恢复，`locking_test.go` 同样有恢复。CI 带 DSN 时不会因方言泄漏导致误判。
+
+#### 仍未验证的 gap（诚实记录）
+
+- **ClickHouse 审计分支**：`RecordAuditLog` 的 ClickHouse 编码路径无任何测试，CI 也不起 ClickHouse。
+- **真实 Redis**：token fence 仅用 miniredis 验证；Lua 行为在真实 Redis 上未验证。
+- **`fence` TTL 10s 与 DB 写耗时**：未压测，DB 写超过 10s 时旧快照可能回填。
+- **前端运行时**：footer 净化只做了静态一致性判断，未跑 typecheck。
+- **MySQL/PostgreSQL 的 DDL 与索引**：本系列未改 schema，但 SearchChannels 新查询的执行计划未在真实大表上验证。
